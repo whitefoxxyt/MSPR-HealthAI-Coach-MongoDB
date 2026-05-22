@@ -1,0 +1,72 @@
+name: CI - MongoDB
+
+on:
+  push:
+    branches: [master, main]
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  validate:
+    name: Validation des scripts d'init Mongo
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupération du code
+        uses: actions/checkout@v4
+
+      - name: Vérification syntaxe JavaScript
+        run: |
+          set -e
+          for f in init/*.js; do
+            echo "Checking syntax of $f..."
+            node --check "$f"
+          done
+
+      - name: Démarrage d'un container Mongo avec les scripts d'init
+        run: |
+          set -e
+          docker run -d --name mongo-init-test \
+            -v "$PWD/init:/docker-entrypoint-initdb.d:ro" \
+            mongo:7-jammy
+          # Attente que l'init s'execute (max 30s).
+          for i in $(seq 1 30); do
+            if docker logs mongo-init-test 2>&1 | grep -q "Waiting for connections"; then
+              break
+            fi
+            sleep 1
+          done
+          sleep 3
+
+      - name: Vérification des collections et index créés
+        run: |
+          set -e
+          docker exec mongo-init-test mongosh --quiet --eval '
+            const target = db.getSiblingDB("reco_fitness");
+            const expected = ["user_fitness_profiles", "workout_programs", "recommendation_history"];
+            const actual = target.getCollectionNames();
+            expected.forEach((name) => {
+              if (!actual.includes(name)) {
+                throw new Error("Missing collection: " + name);
+              }
+            });
+            const idx = target.user_fitness_profiles.getIndexes().map((i) => i.name);
+            if (!idx.includes("user_id_unique")) {
+              throw new Error("Missing index user_id_unique on user_fitness_profiles");
+            }
+            print("OK : collections et index Reco-Fitness initialises");
+          '
+
+      - name: Nettoyage
+        if: always()
+        run: docker rm -f mongo-init-test || true
+
+  publish:
+    name: Publication de l'image Docker
+    needs: [validate]
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/docker-publish.yml
+    secrets: inherit
+    permissions:
+      contents: read
+      packages: write
